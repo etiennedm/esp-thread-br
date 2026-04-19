@@ -12,6 +12,14 @@ menu "OpenThread Extension CLI"
         depends on OPENTHREAD_CLI_ESP_EXTENSION && OPENTHREAD_BORDER_ROUTER && EXAMPLE_CONNECT_WIFI
         default y if ESP_WIFI_ENABLED || ESP_WIFI_REMOTE_ENABLED
 
+    config OPENTHREAD_CLI_WIFI_RECONNECT_INTERVAL_MS
+        int "Wi-Fi periodic reconnect interval (ms)"
+        depends on OPENTHREAD_CLI_WIFI
+        range 1000 600000
+        default 10000
+        help
+            Interval used by the Wi-Fi CLI reconnect fallback when normal retries are exhausted.
+
     config OPENTHREAD_CLI_OTA
         bool "Enable OTA command"
         depends on OPENTHREAD_CLI_ESP_EXTENSION && OPENTHREAD_BORDER_ROUTER

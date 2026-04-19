@@ -32,6 +32,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/portmacro.h"
 #include "freertos/task.h"
+#include "freertos/timers.h"
 #include "openthread/cli.h"
 
 #ifndef EXAMPLE_WIFI_SCAN_METHOD
@@ -77,6 +78,8 @@ static esp_ot_wifi_state_t s_wifi_state = OT_WIFI_DISCONNECTED;
 static bool s_border_router_initialized = false;
 static bool s_wifi_handler_registered = false;
 static uint16_t wifi_conn_retry_nums = 0;
+static TimerHandle_t s_periodic_reconnect_timer = NULL;
+static bool s_periodic_reconnect_enabled = false;
 const char wifi_state_string[3][20] = {"disconnected", "connected", "reconnecting"};
 static nvs_handle_t s_wifi_config_nvs_handle = 0;
 #define SSIDKEY "ssid"
@@ -84,6 +87,60 @@ static nvs_handle_t s_wifi_config_nvs_handle = 0;
 #define SSIDMAXLEN 32
 #define PASSWORDMAXLEN 64
 ESP_EVENT_DEFINE_BASE(WIFI_ADDRESS_EVENT);
+
+static void stop_periodic_reconnect(void)
+{
+    s_periodic_reconnect_enabled = false;
+    if (s_periodic_reconnect_timer != NULL && xTimerIsTimerActive(s_periodic_reconnect_timer) == pdTRUE) {
+        ESP_LOGI(OT_EXT_CLI_TAG, "Periodic Wi-Fi reconnect, disable timer");
+        xTimerStop(s_periodic_reconnect_timer, 0);
+    }
+}
+
+static void periodic_reconnect_timer_cb(TimerHandle_t timer)
+{
+    (void)timer;
+
+    if (!s_periodic_reconnect_enabled || s_wifi_state == OT_WIFI_CONNECTED) {
+        return;
+    }
+
+    ESP_LOGI(OT_EXT_CLI_TAG, "Periodic Wi-Fi reconnect, try again...");
+
+    char wifi_ssid[32] = "";
+    char wifi_password[64] = "";
+    esp_ot_wifi_config_get_ssid(wifi_ssid);
+    esp_ot_wifi_config_get_password(wifi_password);
+
+    esp_err_t err = esp_ot_wifi_connect(wifi_ssid, wifi_password);
+
+    if (err != ESP_OK && err != ESP_ERR_WIFI_STATE && err != ESP_ERR_WIFI_NOT_STARTED) {
+        ESP_LOGW(OT_EXT_CLI_TAG, "Periodic Wi-Fi reconnect failed: 0x%x", err);
+    }
+}
+
+static void start_periodic_reconnect(void)
+{
+    s_periodic_reconnect_enabled = true;
+
+    if (s_periodic_reconnect_timer == NULL) {
+        s_periodic_reconnect_timer = xTimerCreate("wifi_reconn",
+                                                  pdMS_TO_TICKS(CONFIG_OPENTHREAD_CLI_WIFI_RECONNECT_INTERVAL_MS),
+                                                  pdTRUE,
+                                                  NULL,
+                                                  periodic_reconnect_timer_cb);
+        if (s_periodic_reconnect_timer == NULL) {
+            ESP_LOGE(OT_EXT_CLI_TAG, "Failed to create periodic reconnect timer");
+            s_periodic_reconnect_enabled = false;
+            return;
+        }
+    }
+
+    if (xTimerIsTimerActive(s_periodic_reconnect_timer) == pdFALSE) {
+        ESP_LOGI(OT_EXT_CLI_TAG, "Periodic Wi-Fi reconnect, enable timer");
+        xTimerStart(s_periodic_reconnect_timer, 0);
+    }
+}
 
 static void handle_wifi_addr_init(void)
 {
@@ -103,25 +160,26 @@ static void handle_wifi_addr_init(void)
 
 static void handler_on_wifi_disconnect(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
-    wifi_conn_retry_nums++;
-    if (wifi_conn_retry_nums > CONFIG_EXAMPLE_WIFI_CONN_MAX_RETRY) {
-        wifi_conn_retry_nums = 0;
-        s_wifi_state = OT_WIFI_DISCONNECTED;
-    } else {
-        s_wifi_state = OT_WIFI_RECONNECTING;
+    s_wifi_state = OT_WIFI_RECONNECTING;
+
+    if (wifi_conn_retry_nums < UINT16_MAX) {
+        wifi_conn_retry_nums++;
     }
+
+    ESP_LOGI(OT_EXT_CLI_TAG, "On wifi disconnect, wifi_conn_retry_nums = %d", wifi_conn_retry_nums);
+    start_periodic_reconnect();
 }
 
 static void handler_on_wifi_connect(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
-    wifi_conn_retry_nums = 0;
     s_wifi_state = OT_WIFI_CONNECTED;
+    wifi_conn_retry_nums = 0;
+    ESP_LOGI(OT_EXT_CLI_TAG, "On wifi connect, stop periodic reconnect");
+    stop_periodic_reconnect();
 }
 
 static esp_err_t wifi_join(const char *ssid, const char *password)
 {
-    ESP_LOGI(OT_EXT_CLI_TAG, "Start example_connect");
-
     wifi_config_t wifi_config = {
         .sta =
             {
@@ -212,12 +270,13 @@ esp_err_t esp_ot_wifi_connect(const char *ssid, const char *password)
 
 esp_err_t esp_ot_wifi_disconnect(void)
 {
-    if (!s_wifi_initialized || s_wifi_state != OT_WIFI_CONNECTED) {
+    if (!s_wifi_initialized || s_wifi_state == OT_WIFI_DISCONNECTED) {
         return ESP_FAIL;
     }
 
     ESP_ERROR_CHECK(esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &handler_on_wifi_disconnect));
     ESP_ERROR_CHECK(esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, &handler_on_wifi_connect));
+    stop_periodic_reconnect();
     s_wifi_handler_registered = false;
     s_wifi_state = OT_WIFI_DISCONNECTED;
     esp_err_t err = example_wifi_sta_do_disconnect();
